@@ -68,6 +68,11 @@ Refer to the transformations.py module for documentation and tests.\n\
 #include "stdio.h"
 #include "string.h"
 #include "numpy/arrayobject.h"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #define EPSILON 8.8817841970012523e-016 /* 4.0 * DBL_EPSILON */
 #define PIVOT_TOLERANCE 1.0e-14
@@ -3834,6 +3839,140 @@ _fail:
 }
 
 /*
+Sum of squares of contiguous double array using 4-way unrolled SIMD/scalar
+accumulators to expose ILP without requiring -ffast-math.
+*/
+static double
+sum_squares_f64(
+    const double *dptr,
+    Py_ssize_t size)
+{
+    Py_ssize_t i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    __m256d acc2 = _mm256_setzero_pd();
+    __m256d acc3 = _mm256_setzero_pd();
+    for (; i + 16 <= size; i += 16) {
+        __m256d v0 = _mm256_loadu_pd(dptr + i);
+        __m256d v1 = _mm256_loadu_pd(dptr + i + 4);
+        __m256d v2 = _mm256_loadu_pd(dptr + i + 8);
+        __m256d v3 = _mm256_loadu_pd(dptr + i + 12);
+        acc0 = _mm256_fmadd_pd(v0, v0, acc0);
+        acc1 = _mm256_fmadd_pd(v1, v1, acc1);
+        acc2 = _mm256_fmadd_pd(v2, v2, acc2);
+        acc3 = _mm256_fmadd_pd(v3, v3, acc3);
+    }
+    acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    for (; i + 4 <= size; i += 4) {
+        __m256d v = _mm256_loadu_pd(dptr + i);
+        acc0 = _mm256_fmadd_pd(v, v, acc0);
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc0);
+    __m128d hi = _mm256_extractf128_pd(acc0, 1);
+    __m128d sum2 = _mm_add_pd(lo, hi);
+    double sum = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+    for (; i < size; i++) {
+        sum += dptr[i] * dptr[i];
+    }
+    return sum;
+#elif defined(__SSE2__)
+    __m128d acc0 = _mm_setzero_pd();
+    __m128d acc1 = _mm_setzero_pd();
+    __m128d acc2 = _mm_setzero_pd();
+    __m128d acc3 = _mm_setzero_pd();
+    for (; i + 8 <= size; i += 8) {
+        __m128d v0 = _mm_loadu_pd(dptr + i);
+        __m128d v1 = _mm_loadu_pd(dptr + i + 2);
+        __m128d v2 = _mm_loadu_pd(dptr + i + 4);
+        __m128d v3 = _mm_loadu_pd(dptr + i + 6);
+        acc0 = _mm_add_pd(acc0, _mm_mul_pd(v0, v0));
+        acc1 = _mm_add_pd(acc1, _mm_mul_pd(v1, v1));
+        acc2 = _mm_add_pd(acc2, _mm_mul_pd(v2, v2));
+        acc3 = _mm_add_pd(acc3, _mm_mul_pd(v3, v3));
+    }
+    acc0 = _mm_add_pd(_mm_add_pd(acc0, acc1), _mm_add_pd(acc2, acc3));
+    for (; i + 2 <= size; i += 2) {
+        __m128d v = _mm_loadu_pd(dptr + i);
+        acc0 = _mm_add_pd(acc0, _mm_mul_pd(v, v));
+    }
+    double sum = _mm_cvtsd_f64(_mm_add_sd(acc0, _mm_unpackhi_pd(acc0, acc0)));
+    for (; i < size; i++) {
+        sum += dptr[i] * dptr[i];
+    }
+    return sum;
+#else
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (; i + 4 <= size; i += 4) {
+        s0 += dptr[i] * dptr[i];
+        s1 += dptr[i + 1] * dptr[i + 1];
+        s2 += dptr[i + 2] * dptr[i + 2];
+        s3 += dptr[i + 3] * dptr[i + 3];
+    }
+    double sum = (s0 + s1) + (s2 + s3);
+    for (; i < size; i++) {
+        sum += dptr[i] * dptr[i];
+    }
+    return sum;
+#endif
+}
+
+/*
+Scale contiguous double array: optr[i] = dptr[i] * scale.
+Safe for both disjoint arrays and exact in-place (optr == dptr), falling back
+to element-by-element scaling for partially overlapping views.
+*/
+static void
+scale_f64(
+    const double *dptr,
+    double *optr,
+    Py_ssize_t size,
+    double scale)
+{
+    Py_ssize_t i = 0;
+    if (optr != dptr && optr > dptr && optr < dptr + size) {
+        for (; i < size; i++) {
+            optr[i] = dptr[i] * scale;
+        }
+        return;
+    }
+#if defined(__AVX2__)
+    __m256d s = _mm256_set1_pd(scale);
+    for (; i + 16 <= size; i += 16) {
+        __m256d v0 = _mm256_mul_pd(_mm256_loadu_pd(dptr + i), s);
+        __m256d v1 = _mm256_mul_pd(_mm256_loadu_pd(dptr + i + 4), s);
+        __m256d v2 = _mm256_mul_pd(_mm256_loadu_pd(dptr + i + 8), s);
+        __m256d v3 = _mm256_mul_pd(_mm256_loadu_pd(dptr + i + 12), s);
+        _mm256_storeu_pd(optr + i, v0);
+        _mm256_storeu_pd(optr + i + 4, v1);
+        _mm256_storeu_pd(optr + i + 8, v2);
+        _mm256_storeu_pd(optr + i + 12, v3);
+    }
+    for (; i + 4 <= size; i += 4) {
+        _mm256_storeu_pd(optr + i, _mm256_mul_pd(_mm256_loadu_pd(dptr + i), s));
+    }
+#elif defined(__SSE2__)
+    __m128d s = _mm_set1_pd(scale);
+    for (; i + 8 <= size; i += 8) {
+        __m128d v0 = _mm_mul_pd(_mm_loadu_pd(dptr + i), s);
+        __m128d v1 = _mm_mul_pd(_mm_loadu_pd(dptr + i + 2), s);
+        __m128d v2 = _mm_mul_pd(_mm_loadu_pd(dptr + i + 4), s);
+        __m128d v3 = _mm_mul_pd(_mm_loadu_pd(dptr + i + 6), s);
+        _mm_storeu_pd(optr + i, v0);
+        _mm_storeu_pd(optr + i + 2, v1);
+        _mm_storeu_pd(optr + i + 4, v2);
+        _mm_storeu_pd(optr + i + 6, v3);
+    }
+    for (; i + 2 <= size; i += 2) {
+        _mm_storeu_pd(optr + i, _mm_mul_pd(_mm_loadu_pd(dptr + i), s));
+    }
+#endif
+    for (; i < size; i++) {
+        optr[i] = dptr[i] * scale;
+    }
+}
+
+/*
 Vector length along axis of ndarray.
 */
 static const char py_vector_norm_doc[] =
@@ -3883,15 +4022,13 @@ py_vector_norm(
         }
 
         if (
-            (PyArray_NDIM(data) == 1) &&
-            (PyArray_STRIDE(data, 0) == sizeof(double)))
+            PyArray_IS_C_CONTIGUOUS(data) ||
+            PyArray_IS_F_CONTIGUOUS(data))
         {
-            Py_ssize_t i;
-            double* dptr = PyArray_DATA(data);
-            #pragma vector always
-            for (i = 0; i < PyArray_DIM(data, 0); i++) {
-                len += dptr[i] * dptr[i];
-            }
+            len = sum_squares_f64(
+                (const double *)PyArray_DATA(data),
+                PyArray_SIZE(data)
+            );
         }
         else {
             double t;
@@ -3975,15 +4112,11 @@ py_vector_norm(
         size = PyArray_DIM(data, axis);
 
         if (dstride == sizeof(double)) {
-            double *dptr;
-            double len;
             while (dit->index < dit->size) {
-                dptr = (double *)dit->dataptr;
-                len = 0.0;
-                #pragma vector always
-                for (s = 0; s < size; s++) {
-                    len += dptr[s] * dptr[s];
-                }
+                double len = sum_squares_f64(
+                    (const double *)dit->dataptr,
+                    size
+                );
                 *((double *)oit->dataptr) = sqrt(len);
                 PyArray_ITER_NEXT(oit);
                 PyArray_ITER_NEXT(dit);
@@ -4090,20 +4223,14 @@ py_unit_vector(
     if (axis == NPY_RAVEL_AXIS) {
         /* iterate over all elements */
         if (
-            (PyArray_NDIM(data) == 1) &&
-            (PyArray_STRIDE(data, 0) == sizeof(double)) &&
-            (PyArray_STRIDE(out, 0) == sizeof(double)))
+            (PyArray_IS_C_CONTIGUOUS(data) && PyArray_IS_C_CONTIGUOUS(out)) ||
+            (PyArray_IS_F_CONTIGUOUS(data) && PyArray_IS_F_CONTIGUOUS(out)))
         {
-
-            Py_ssize_t i, size = PyArray_DIM(data, 0);
-            double *dptr = (double *)PyArray_DATA(data);
+            Py_ssize_t size = PyArray_SIZE(data);
+            const double *dptr = (const double *)PyArray_DATA(data);
             double *optr = (double *)PyArray_DATA(out);
-            double len = 0.0;
+            double len = sum_squares_f64(dptr, size);
 
-            #pragma vector always
-            for (i = 0; i < size; i++) {
-                len += dptr[i] * dptr[i];
-            }
             if (size > 0 && len < EPSILON * EPSILON) {
                 PyErr_Format(
                     PyExc_ValueError,
@@ -4112,11 +4239,7 @@ py_unit_vector(
                 goto _fail;
             }
             if (size > 0) {
-                len = 1.0 / sqrt(len);
-                #pragma vector always
-                for (i = 0; i < size; i++) {
-                    optr[i] = dptr[i] * len;
-                }
+                scale_f64(dptr, optr, size, 1.0 / sqrt(len));
             }
         }
         else {
@@ -4187,17 +4310,10 @@ py_unit_vector(
         size = PyArray_DIM(data, axis);
 
         if ((dstride == sizeof(double)) && (ostride == sizeof(double))) {
-            Py_ssize_t i;
-            double len;
-            double *optr, *dptr;
             while (dit->index < dit->size) {
-                len = 0.0;
-                optr = (double *)oit->dataptr;
-                dptr = (double *)dit->dataptr;
-                #pragma vector always
-                for (i = 0; i < size; i++) {
-                    len += dptr[i] * dptr[i];
-                }
+                const double *dptr = (const double *)dit->dataptr;
+                double *optr = (double *)oit->dataptr;
+                double len = sum_squares_f64(dptr, size);
                 if (size > 0 && len < EPSILON * EPSILON) {
                     PyErr_Format(
                         PyExc_ValueError,
@@ -4205,10 +4321,8 @@ py_unit_vector(
                     );
                     goto _fail;
                 }
-                len = 1.0 / sqrt(len);
-                #pragma vector always
-                for (i = 0; i < size; i++) {
-                    optr[i] = dptr[i] * len;
+                if (size > 0) {
+                    scale_f64(dptr, optr, size, 1.0 / sqrt(len));
                 }
                 PyArray_ITER_NEXT(oit);
                 PyArray_ITER_NEXT(dit);
